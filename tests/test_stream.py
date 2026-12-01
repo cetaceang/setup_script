@@ -55,7 +55,13 @@ class StreamTests(unittest.TestCase):
         self.stub('systemctl', '''#!/bin/bash
 printf '%s\\n' "$*" >> "$FIXTURE/systemctl.log"
 if [[ $1 == show ]]; then
-  printf '{ path=%s ; argv[]=%s -g daemon on; master_process on; ; ignore_errors=no ; }\\n' "$(command -v nginx)" "$(command -v nginx)"
+  if [[ $* == *--property=MainPID* ]]; then
+    printf '%s\\n' "${NPCTL_TEST_MAIN_PID:-0}"
+  else
+    binary=$(command -v nginx)
+    printf '{ path=%s ; argv[]=%s ; ignore_errors=no ; }\\n' "$binary" \
+      "${NPCTL_TEST_EXECSTART:-$binary -g daemon on; master_process on;}"
+  fi
 fi
 if [[ $1 == reload && -f $FIXTURE/fail_reload ]]; then rm "$FIXTURE/fail_reload"; exit 1; fi
 ''')
@@ -819,6 +825,72 @@ safe_update_npctl''')
         self.run_bash('stream_transaction stream_do_disable')
         self.assertIn('listen 443 ssl http2;', site.read_text())
         self.assertIn('listen [::]:443 ssl http2;', site.read_text())
+
+    def test_reads_title_from_systemd_main_pid_for_matching_executable(self):
+        binary = shutil.which('sleep')
+        self.env['EXPECTED_TITLE'] = f'nginx: master process {binary} -c {self.env["MAIN"]}'
+        self.env['EXPECTED_BINARY'] = binary
+        with subprocess.Popen([self.env['EXPECTED_TITLE'], '30'], executable=binary) as process:
+            try:
+                self.env['NPCTL_TEST_MAIN_PID'] = str(process.pid)
+                self.run_bash('stream_read_service_master_title "$EXPECTED_BINARY" title && [[ $title == "$EXPECTED_TITLE" ]]')
+                self.run_bash('stream_read_service_master_title "$(command -v nginx)" title', success=False)
+            finally:
+                process.terminate()
+
+    def test_disable_with_official_systemd_unit_and_default_main_config(self):
+        original_sites = {p: p.read_bytes() for p in self.available.iterdir()}
+        self.enable()
+        self.add_relay('node.example.com', 39149)
+        mappings = (self.stream / 'nodes.tsv').read_bytes()
+        binary = self.bin / 'nginx'
+        self.env['NPCTL_TEST_EXECSTART'] = f'{binary} -c ${{CONFFILE}}'
+        self.run_bash('''stream_read_service_master_title() {
+  printf -v "$2" 'nginx: master process %s -c %s' "$1" "$MAIN"
+}
+stream_disable''', input='y\n')
+        self.assertFalse((self.stream / 'enabled').exists())
+        self.assertFalse((self.stream / 'stream.conf').exists())
+        self.assertNotIn('Managed by npctl SNI', (self.nginx / 'nginx.conf').read_text())
+        self.assertEqual((self.stream / 'nodes.tsv').read_bytes(), mappings)
+        for path, content in original_sites.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_disable_refuses_unverified_or_custom_unit_layout(self):
+        self.enable()
+        before = {p: p.read_bytes() for p in [self.nginx / 'nginx.conf', *self.stream.iterdir(), *self.available.iterdir()]}
+        reloads = (self.root / 'systemctl.log').read_text().count('reload nginx')
+        binary = self.bin / 'nginx'
+        default_title = f'nginx: master process {binary} -c {self.env["MAIN"]}'
+        for flags, title in [('-c ${CONFFILE}', ''),
+                             ('-c ${CONFFILE}', default_title + '.alternate'),
+                             ('-c ${CONFFILE}', default_title + '\n'),
+                             ('-c ${CONFFILE}', default_title + ' -p /alternate'),
+                             ('-c ${OTHER}', default_title),
+                             ('-c ${CONFFILE} -p /alternate', default_title),
+                             ('-c /alternate/nginx.conf', default_title)]:
+            with self.subTest(flags=flags, title=title):
+                self.env['NPCTL_TEST_EXECSTART'] = f'{binary} {flags}'
+                self.env['NPCTL_TEST_MASTER_TITLE'] = title
+                self.run_bash('''stream_read_service_master_title() {
+  [[ $NPCTL_TEST_MASTER_TITLE ]] || return 1
+  printf -v "$2" '%s' "$NPCTL_TEST_MASTER_TITLE"
+}
+stream_disable''', success=False, input='y\n')
+        self.assertEqual((self.root / 'systemctl.log').read_text().count('reload nginx'), reloads)
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_layout_refuses_when_nginx_dump_uses_another_main_config(self):
+        self.env['NPCTL_TEST_EXECSTART'] = f'{self.bin / "nginx"} -c ${{CONFFILE}}'
+        self.stub('nginx', '''#!/bin/bash
+if [[ $1 == -T ]]; then printf '# configuration file /alternate/nginx.conf:\\n'; fi
+''')
+        result = self.run_bash('''stream_read_service_master_title() {
+  printf -v "$2" 'nginx: master process %s -c %s' "$1" "$MAIN"
+}
+stream_check_layout''', success=False)
+        self.assertIn('nginx -T 未使用管理的主配置', result.stderr)
 
     def test_websocket_http2_acme_redirect_and_certificate_references_preserved(self):
         self.enable()

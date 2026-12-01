@@ -123,6 +123,8 @@ Stream 没有终止客户端 TLS。此模式不使用 PROXY protocol，也不伪
 
 菜单 **5 → 6. 禁用** 将普通网站恢复到启用前的 443 监听指令，恢复普通新网站的默认公网 443 监听，移除主配置中的本工具 Stream include。本地专用 HTTPS 回落保持 127.0.0.1:8443。映射、部署方式、网站、内容和证书继续保留，随后可重新启用。重复启用/禁用不会生成重复配置。
 
+如果旧版在 **5 → 6** 报「Nginx 服务使用自定义配置/参数」，先用新版完整仓库运行 `sudo bash setup.sh` → **9. 安全更新 npctl**，退出旧菜单后重新 `sudo npctl`。nginx.org 的 systemd 服务可能显示 `-c ${CONFFILE}`；新版会核对运行中的主进程和 `nginx -T` 是否使用 `/etc/nginx/nginx.conf`，不会把占位符本身当成自定义配置。若实际使用另一个主配置或有其他自定义启动参数，仍会停止自动迁移；可用 `systemctl show nginx -p ExecStart -p MainPID` 和 `ps -p <MainPID> -o args=` 检查，不要为跳过检查而修改服务单元或手动删 Stream include。
+
 每次 SNI 变更前都在 `/var/backups/npctl/sni-<时间>-<随机>/` 保存本次涉及文件的原内容、权限、符号链接及“原本不存在”的信息。修改完成后只有 `nginx -t` 通过才 reload；校验失败自动恢复文件；reload 失败恢复文件并尝试校验、重载旧配置。任何站点失败都会撤销整个事务。
 
 成功或失败的提示包含对应备份路径。手动恢复到该次操作前：

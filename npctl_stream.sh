@@ -88,16 +88,33 @@ stream_collect_sites() {
   shopt -u nullglob
 }
 
-stream_check_layout() {
-  local dump sockets raw argv option service_binary
+stream_read_service_master_title() {
+  local binary=$1 output=$2 pid
+  pid=$(systemctl show nginx --property=MainPID --value) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $binary ]] || return 1
+  IFS= read -r -d '' "$output" 2>/dev/null <"/proc/$pid/cmdline"
+}
+
+stream_check_service_config() {
+  local raw argv option service_binary title
   local -a service_words
   raw=$(systemctl show nginx --property=ExecStart --value) || return 1
   [[ $raw == *'argv[]='* ]] || { warn '无法识别 Nginx 服务的启动参数。'; return 1; }
   argv=${raw#*argv[]=}
   argv=${argv%% ; ignore_errors=*}
+  service_binary=$(command -v nginx) || return 1
+  # systemctl reports the literal variable in nginx.org's unit, not its value.
+  # Check the running master instead of sourcing the systemd EnvironmentFile.
+  if [[ $argv == "$service_binary -c \${CONFFILE}" ]]; then
+    if ! stream_read_service_master_title "$service_binary" title ||
+        [[ $title != "nginx: master process $service_binary -c $NGINX_MAIN_CONFIG" ]]; then
+      warn "无法确认运行中的 Nginx 使用 $NGINX_MAIN_CONFIG（服务以 \${CONFFILE} 指定配置），停止自动迁移。"
+      return 1
+    fi
+    return 0
+  fi
   argv=${argv/ -g daemon on; master_process on;/}
   read -r -a service_words <<<"$argv"
-  service_binary=$(command -v nginx)
   [[ ${service_words[0]:-} == "$service_binary" ]] || { warn 'Nginx 服务使用其他内核或包装程序，停止自动迁移。'; return 1; }
   service_words=("${service_words[@]:1}")
   while ((${#service_words[@]})); do
@@ -107,10 +124,20 @@ stream_check_layout() {
     }
     service_words=("${service_words[@]:2}")
   done
+}
+
+stream_check_layout() {
+  local dump sockets loaded_main
+  stream_check_service_config || return 1
   nginx -t || return 1
   stream_collect_sites || return 1
   dump=$(mktemp) || return 1
   if ! nginx -T >"$dump" 2>/dev/null; then rm -f "$dump"; return 1; fi
+  if ! IFS= read -r loaded_main <"$dump" || [[ $loaded_main != "# configuration file $NGINX_MAIN_CONFIG:" ]]; then
+    rm -f "$dump"
+    warn "nginx -T 未使用管理的主配置 $NGINX_MAIN_CONFIG，停止自动迁移。"
+    return 1
+  fi
   python3 "$NPCTL_STREAM_PARSER" probe "$dump" "$NPCTL_STREAM_DIR/stream.conf" "${STREAM_SITES[@]}"
   local result=$?
   rm -f "$dump"
